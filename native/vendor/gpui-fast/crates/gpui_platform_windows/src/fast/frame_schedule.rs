@@ -91,23 +91,20 @@ impl FrameRequest {
         }
     }
 
-    /// Starts scheduling after the window is added to the worker's tracked list.
-    pub(crate) fn start(&self) {
-        // A creation-time request may have woken the worker before registration.
+    /// Registration and visibility changes must wake the worker even if a hidden
+    /// window already has a dirty frame parked.
+    pub(crate) fn wake_for_frame(&self) {
         self.pending.store(true, Ordering::Release);
         self.wake.request();
     }
 
     pub(crate) fn poll(&self, is_presentable: impl FnOnce() -> bool) -> FramePass {
-        // Retire this wake before sampling visibility. Even a hidden window must
-        // let the next request wake the worker, including one racing the sample.
-        let requested = self.take();
         let presentable = is_presentable();
+        let requested = presentable && self.take();
         let changed = self.presentable.swap(presentable, Ordering::Relaxed) != presentable;
         FramePass {
             presentable,
             changed,
-            // A hidden pass may have consumed the only request for dirty content.
             redraw: presentable && (requested || changed),
         }
     }
@@ -177,7 +174,7 @@ pub(crate) fn frame_wake(coordinator: &DrawCoordinator) -> Arc<FrameWake> {
 }
 
 pub(crate) fn can_redraw(hwnd: HWND) -> bool {
-    // The main thread may destroy a window while the VSync thread still holds its handle;
+    // SAFETY: IsWindow accepts stale handles. The main thread may destroy a window while the VSync thread still holds its handle;
     // skip it instead of letting the caller call RedrawWindow on an invalid HWND.
     unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
@@ -329,7 +326,7 @@ mod tests {
             if consumed {
                 assert!(request.take());
             }
-            request.start();
+            request.wake_for_frame();
             assert!(*wake.pending.lock());
             assert!(wake.wait(&AtomicBool::new(false), true));
             assert!(request.take());
@@ -339,13 +336,17 @@ mod tests {
     }
 
     #[test]
-    fn hidden_first_pass_allows_the_next_request_to_wake_the_worker() {
+    fn hidden_dirty_frames_coalesce_until_show_wakes_the_worker() {
         let wake = Arc::new(FrameWake::default());
         let request = FrameRequest::new(wake.clone());
-        request.start();
+        request.wake_for_frame();
         assert!(wake.wait(&AtomicBool::new(false), true));
         assert!(!request.poll(|| false).redraw);
-        request.request();
+        for _ in 0..100 {
+            request.request();
+            assert!(!*wake.pending.lock());
+        }
+        request.wake_for_frame();
         assert!(*wake.pending.lock());
         assert!(wake.wait(&AtomicBool::new(false), true));
         assert!(request.poll(|| true).redraw);
@@ -356,10 +357,10 @@ mod tests {
     fn a_show_racing_the_visibility_check_keeps_its_request() {
         let wake = Arc::new(FrameWake::default());
         let request = FrameRequest::new(wake.clone());
-        request.start();
+        request.wake_for_frame();
         assert!(wake.wait(&AtomicBool::new(false), true));
         let hidden = request.poll(|| {
-            request.request();
+            request.wake_for_frame();
             false
         });
         assert!(!hidden.redraw);
@@ -370,7 +371,7 @@ mod tests {
     #[test]
     fn restoring_a_window_redraws_once_even_if_another_window_woke_the_worker() {
         let request = FrameRequest::new(Arc::new(FrameWake::default()));
-        request.start();
+        request.wake_for_frame();
         assert!(request.poll(|| true).redraw);
         request.request();
         assert!(!request.poll(|| false).redraw);

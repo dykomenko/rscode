@@ -402,9 +402,8 @@ impl WindowsWindowInner {
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
         }
-        // Registration may have been serviced before ShowWindow. If the first
-        // request is still pending, this coalesces with it.
-        self.state.fast_frame_request.request();
+        // The worker may have parked the first request before ShowWindow.
+        self.state.fast_frame_request.wake_for_frame();
     }
 
     pub(crate) fn system_settings(&self) -> &WindowsSystemSettings {

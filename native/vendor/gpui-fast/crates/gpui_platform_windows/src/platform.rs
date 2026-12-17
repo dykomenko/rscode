@@ -797,7 +797,7 @@ impl Platform for WindowsPlatform {
             frame_signal: window.state.frame_signal.clone(),
             fast_frame_request: Arc::clone(&window.state.fast_frame_request),
         });
-        crate::fast::frame_schedule::FrameRequest::start(&window.state.fast_frame_request);
+        window.state.fast_frame_request.wake_for_frame();
 
         Ok(Box::new(window))
     }
