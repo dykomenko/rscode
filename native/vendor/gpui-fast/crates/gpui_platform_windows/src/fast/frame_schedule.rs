@@ -62,7 +62,15 @@ impl FrameWake {
     }
 }
 
+pub(crate) struct FramePass {
+    pub(crate) presentable: bool,
+    pub(crate) changed: bool,
+    pub(crate) redraw: bool,
+}
+
 pub(crate) struct FrameRequest {
+    // Last visibility sampled by the VSync worker.
+    presentable: AtomicBool,
     pending: AtomicBool,
     wake: Arc<FrameWake>,
 }
@@ -70,6 +78,7 @@ pub(crate) struct FrameRequest {
 impl FrameRequest {
     pub(crate) fn new(wake: Arc<FrameWake>) -> Self {
         Self {
+            presentable: AtomicBool::new(false),
             pending: AtomicBool::new(false),
             wake,
         }
@@ -87,6 +96,20 @@ impl FrameRequest {
         // A creation-time request may have woken the worker before registration.
         self.pending.store(true, Ordering::Release);
         self.wake.request();
+    }
+
+    pub(crate) fn poll(&self, is_presentable: impl FnOnce() -> bool) -> FramePass {
+        // Retire this wake before sampling visibility. Even a hidden window must
+        // let the next request wake the worker, including one racing the sample.
+        let requested = self.take();
+        let presentable = is_presentable();
+        let changed = self.presentable.swap(presentable, Ordering::Relaxed) != presentable;
+        FramePass {
+            presentable,
+            changed,
+            // A hidden pass may have consumed the only request for dirty content.
+            redraw: presentable && (requested || changed),
+        }
     }
 
     pub(crate) fn take(&self) -> bool {
@@ -153,13 +176,10 @@ pub(crate) fn frame_wake(coordinator: &DrawCoordinator) -> Arc<FrameWake> {
     coordinator.fast_frame_wake.clone()
 }
 
-/// Takes a window's pending request; the worker redraws only windows that asked for a frame.
-pub(crate) fn take_request(hwnd: HWND, request: &FrameRequest) -> bool {
-    #[cfg(test)]
-    crate::fast::native_tests::before_frame_request(hwnd);
+pub(crate) fn can_redraw(hwnd: HWND) -> bool {
     // The main thread may destroy a window while the VSync thread still holds its handle;
     // skip it instead of letting the caller call RedrawWindow on an invalid HWND.
-    request.take() && unsafe { IsWindow(Some(hwnd)) }.as_bool()
+    unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
 /// A gap longer than this between frames means the worker woke from idle.
@@ -316,6 +336,46 @@ mod tests {
             assert!(!request.take());
             assert!(!*wake.pending.lock());
         }
+    }
+
+    #[test]
+    fn hidden_first_pass_allows_the_next_request_to_wake_the_worker() {
+        let wake = Arc::new(FrameWake::default());
+        let request = FrameRequest::new(wake.clone());
+        request.start();
+        assert!(wake.wait(&AtomicBool::new(false), true));
+        assert!(!request.poll(|| false).redraw);
+        request.request();
+        assert!(*wake.pending.lock());
+        assert!(wake.wait(&AtomicBool::new(false), true));
+        assert!(request.poll(|| true).redraw);
+        assert!(!request.poll(|| true).redraw);
+    }
+
+    #[test]
+    fn a_show_racing_the_visibility_check_keeps_its_request() {
+        let wake = Arc::new(FrameWake::default());
+        let request = FrameRequest::new(wake.clone());
+        request.start();
+        assert!(wake.wait(&AtomicBool::new(false), true));
+        let hidden = request.poll(|| {
+            request.request();
+            false
+        });
+        assert!(!hidden.redraw);
+        assert!(*wake.pending.lock());
+        assert!(request.take());
+    }
+
+    #[test]
+    fn restoring_a_window_redraws_once_even_if_another_window_woke_the_worker() {
+        let request = FrameRequest::new(Arc::new(FrameWake::default()));
+        request.start();
+        assert!(request.poll(|| true).redraw);
+        request.request();
+        assert!(!request.poll(|| false).redraw);
+        assert!(request.poll(|| true).redraw);
+        assert!(!request.poll(|| true).redraw);
     }
 
     #[test]
